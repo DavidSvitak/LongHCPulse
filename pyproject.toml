@@ -17,7 +17,7 @@ requires-python = ">=3.8"
 dev = ["pytest>=8"]
 
 [tool.setuptools]
-packages = ["LongHCPulse"]
+packages = ["LongHCPulse", "LongHCPulse.io"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
