@@ -1,0 +1,3 @@
+# The tests need the example data in data/, which is not part of the source
+# distribution, so do not ship a partial tests/ directory to PyPI.
+prune tests
