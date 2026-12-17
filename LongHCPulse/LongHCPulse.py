@@ -11,6 +11,7 @@ from scipy.interpolate import interp1d
 from scipy.interpolate import CubicSpline
 import copy
 import pickle
+from .io import read_ppms_cal, read_ppms_raw
 cc = matplotlib.colors.ColorConverter()
 
 
@@ -40,19 +41,19 @@ class LongHCPulse:
 
 
 
-	def _importData(self,rawfile,calfile,sampmass,molarmass,scaleshortpulse, 
+	def _importData(self,rawfile,calfile,sampmass,molarmass,scaleshortpulse,
 					AdiabaticCriterion):
 		# Import thermal conductivity and thermometer resistivity values from calibration file
 		print(" - Importing data...")
 		self.importCalibration(calfile)
 
-		# Get the number of points per heating/cooling curve, and the number of curves in the file
-		numpts, numcurves = self._countpoints(rawfile)
-
-		DataHeader = False
-		DataLines = False	#index for keeping track of when data begins in file
-		i = 0 		# Index for keeping track of data points
-		j = 0-1 	# Index for keeping track of heating curves
+		pulses = read_ppms_raw(rawfile)
+		if len(pulses) == 0:
+			raise ValueError("no pulses found in %s" % rawfile)
+		numcurves = len(pulses)
+		# Length of the longest heating or cooling curve. Shorter ones are padded with nan.
+		numpts = max(max(np.count_nonzero(p.heater_on), np.count_nonzero(~p.heater_on))
+					for p in pulses)
 
 		self.rawdata = np.empty((numcurves,3,numpts,2))*np.nan  # Array which holds all raw data in file
 			# First index: pulse number
@@ -65,91 +66,46 @@ class LongHCPulse:
 		self.Bfield = np.empty((numcurves))*np.nan	# Array for holding magnetic field
 		self.ShortPulse = np.zeros((numcurves))	# gives HC if pulse is a short pulse, zero if long pulse
 		self.AddendaHC = np.zeros((2,numcurves))	# Subtracted from HC at the very end.
-		
-		self.ThermCondWire = np.zeros((2,numcurves))	# Used to compare 
-		##self.ThermCondWire = []
 
-		# Import data
-		for line in open(rawfile):
+		self.ThermCondWire = np.zeros((2,numcurves))	# Used to compare
 
-			if DataLines==True:
-				d = line.strip('\n').split(",")
-				if d[1] == '':  #only accept lines for which there are no comments
-					if d[4] == '0':		
-						kk = 1 # If heater power is zero, it's a cooling curve.
-						self.rawdata[j,0,i,kk] = d[0] #time (s)
-						#self.rawdata[j,1,i,kk] = d[3] #Temp (K)  BAD!! UNCORRECTED!!
-						self.rawdata[j,2,i,kk] = d[4] #Heater Power (W)
-						self.rawdata[j,1,i,kk] = self._resisToTemp(float(d[2]), self.Bfield[j])
-						i+=1
-					else:	
-						kk = 0  # heating curve.
-						self.rawdata[j,0,ii,kk] = d[0] #time (s)
-						#self.rawdata[j,1,ii,kk] = d[3] #Temp (K) BAD!! UNCORRECTED!!
-						self.rawdata[j,2,ii,kk] = d[4] #Heater Power (W)
-						self.rawdata[j,1,ii,kk] = self._resisToTemp(float(d[2]), self.Bfield[j])
+		for j, pulse in enumerate(pulses):
+			# Print progress
+			sys.stdout.write('\r %d%% ' % (100*j/numcurves))
+			sys.stdout.flush() # important for printing progress
 
-						#  Attempt to correct heating pulses for improper power values. Didn't work.
-						# Assumes that voltage is measured across heater 
-						startT = self.rawdata[j,1,0,0]
-						#self.rawdata[j,2,ii,kk] *= self._HeaterRes(startT) /\
-						#		 self._HeaterRes(self.rawdata[j,1,ii,kk])
-						ii +=1
+			# Note that the log files typically show this to be constant over each pulse
+			self.Tb[j] = pulse.bath_temperature
+			self.Bfield[j] = round(pulse.field,0)
+			if "TempMinMidMax" in pulse.params:
+				self.Tstart[j] = float(pulse.params["TempMinMidMax"].split('|')[0])
 
-			# find the information needed to compute heat capacity
-			if DataLines==False:
-				if "SystemTemp=" in line:
-					self.Tb[j] = float(line.strip('\n').split(',')[1][11:])
-					# Note that the log files typically show this to be constant over each pulse
-				#if "StableStartTemperature=" in line:
-				#	self.Tb[j] = float(line.split(',')[1][len("StableStartTemperature="):-2])
+			fit = pulse.ppms_fit
+			self.Tsamp[j] = fit.sample_temperature
+			# CRITERION FOR ADIABATIC PULSE: Trise/Tsamp < AdiabaticCriterion
+			# If this is true, then save the sample heat capacity. If not, value = 0
+			Tratio = fit.temperature_rise / self.Tsamp[j]
+			if Tratio < AdiabaticCriterion and not np.isnan(fit.sample_heat_capacity):
+				self.ShortPulse[j] = fit.sample_heat_capacity
 
+			if not np.isnan(fit.addenda_heat_capacity):
+				self.AddendaHC[0,j] = self.Tsamp[j]
+				# Convert to J/K from microJ/K
+				self.AddendaHC[1,j] = fit.addenda_heat_capacity*1e-6
 
-				if "TempMinMidMax=" in line:
-					self.Tstart[j] = float(line.strip('\n').split(',')[1][len("TempMinMidMax="):].split('|')[0])
+			if not np.isnan(fit.wire_conductance):
+				self.ThermCondWire[0,j] = self.Tsamp[j]
+				self.ThermCondWire[1,j] = fit.wire_conductance
 
-
-				if "Field=" in line:
-					self.Bfield[j] = round(float(line.strip('\n').split(',')[1][6:]),0)
-
-				if "SampHC=" in line:
-					SampHC = float(line.strip('\n').split(',')[1][7:])
-
-				# determine if it's long pulse or short pulse
-				if "SampleTemp=" in line:
-					self.Tsamp[j] = float(line.strip('\n').split(',')[1][11:])
-				if "TempRise=" in line:
-					TempRise = float(line.strip('\n').split(',')[1][9:])
-					Tratio = TempRise / self.Tsamp[j]
-				# CRITERION FOR ADIABATIC PULSE: Trise/Tsamp < AdiabaticCriterion
-				# If this is true, then save the sample heat capacity. If not, value = 0
-				if ("SampHC=" in line and Tratio < AdiabaticCriterion):
-					self.ShortPulse[j] = float(line.strip('\n').split(',')[1][7:])
-
-				if "AddendaHC=" in line:
-					self.AddendaHC[1,j] = float(line.strip('\n').split(',')[1][10:])	# microJ/K
-					self.AddendaHC[0,j] = self.Tsamp[j]
-					# Convert to J/K from microJ/K
-					self.AddendaHC[1,j] *= 1e-6
-
-				if "ThermCondWire=" in line: #and Tratio < AdiabaticCriterion):
-					self.ThermCondWire[1,j] = float(line.strip('\n').split(',')[1][len("ThermCondWire="):])
-					self.ThermCondWire[0,j] = self.Tsamp[j]
-					#self.ThermCondWire.append( [ self.Tsamp[j],
-					#	float(line.split(',')[1][len("ThermCondWire="):-2]) ])
-
-			# These two statements check for data lines
-			if "END:PULSE:PARAMS" in line:	
-				DataLines=True
-				# prepare to take data
-				i=0
-				ii=0
-			if "BEGIN:PULSE:PARAMS" in line:
-				j+=1
-				DataLines=False
-				# Print progress
-				sys.stdout.write('\r %d%% ' % (100*j/numcurves))
-				sys.stdout.flush() # important for printing progress
+			heating = pulse.heater_on
+			for kk, branch in enumerate([heating, ~heating]):  # 0 = heating curve, 1 = cooling curve
+				n = np.count_nonzero(branch)
+				self.rawdata[j,0,:n,kk] = pulse.time[branch] #time (s)
+				self.rawdata[j,2,:n,kk] = pulse.heater_power[branch] #Heater Power (W)
+				# The temperature stored in the file is not used: for long pulses the
+				# PPMS calculates it incorrectly. Recompute it from thermometer resistance.
+				for i, resistance in enumerate(pulse.thermometer_resistance[branch]):
+					self.rawdata[j,1,i,kk] = self._resisToTemp(float(resistance), self.Bfield[j])
 
 		print("\r 100%")
 
@@ -180,20 +136,6 @@ class LongHCPulse:
 		self.shortpulseBflag = []
 		self.Blabels = []
 
-
-
-	def _countpoints(self, infile):
-		numberpoints = 0
-		numberpulses = 0
-		for line in open(infile):
-			if "NBinsOn" in line:
-				pointson = int(line.strip('\n').split(",")[1][8:])
-				numberpulses += 1
-			if "NBinsOff" in line:
-				pointsoff = int(line.strip('\n').split(",")[1][9:])
-				if (pointson) > numberpoints:
-					numberpoints = pointson
-		return numberpoints, numberpulses
 
 
 	def _smooth(self, n):
@@ -386,40 +328,20 @@ class LongHCPulse:
 	def importCalibration(self,calfile):
 		"""Imports thermal conductivity, heater resistivity,
 		and thermometer resistance from calibration file"""
-		lines = open(calfile,'r').readlines()
-		for ll in range(len(lines)):
-			line = lines[ll]
+		cal = read_ppms_cal(calfile)
+		if cal.wire_conductance is not None:
+			self.Kw = cal.wire_conductance
+		if cal.heater_resistance is not None:
+			self.HtrRes = cal.heater_resistance
 
-			if "[Temp_Cond]" in line:
-				self.Kw = np.array(self._recordCalData(lines, ll)).T
-
-			elif "[Temp_HtrRes]" in line:
-				self.HtrRes = np.array(self._recordCalData(lines, ll)).T
-
-			# Import thermometer resistance at various fields (rest of function)
-			elif "[CalibrationFields]" in line:
-				self.CalFields = {'f0':0.0}
-				FieldNames = ['f0']  # there's always zero field
-				numfields = int(lines[ll+1].split('=')[1])
-				for i in range(numfields):
-					cf = lines[ll+2+i].split('=')
-					self.CalFields[cf[0]] = float(cf[1])
-					FieldNames.append(cf[0])
-				ThRes = {fn: [] for fn in FieldNames}
-
-			elif "[Temp_ThRes" in line:
-				if any([x in line for x in FieldNames[1:]]):
-					CalField = [x for x in FieldNames if x in line][0]
-					newdata = self._recordCalData(lines, ll)
-					ThRes[CalField].extend(newdata) 
-
-				# Import zero field data
-				elif "f" not in line:
-					newdata = self._recordCalData(lines, ll)
-					ThRes['f0'].extend(newdata) 
+		# Thermometer resistance at each calibration field. The fields are
+		# named f0 (zero field), f1, f2, ... in increasing calibration number.
+		FieldNames = ['f%d' % i for i in range(len(cal.thermometer_resistance))]
+		self.CalFields = dict(zip(FieldNames, cal.thermometer_resistance.keys()))
+		ThRes = dict(zip(FieldNames, cal.thermometer_resistance.values()))
 
 		for f in FieldNames:  # convert to sorted numpy array
-			ThRes[f] = np.array(ThRes[f])
+			ThRes[f] = ThRes[f].T
 			ThRes[f] = ThRes[f][ThRes[f][:,0].argsort()].T
 
 		# Combine close repeated values in thermometer resistance
@@ -481,14 +403,6 @@ class LongHCPulse:
 		# plt.plot(AvgThTemp[FieldNames[0]][1], 1/AvgThTemp[FieldNames[0]][0], '.')
 		# xdat = np.linspace(AvgThTemp[FieldNames[0]][1][0],AvgThTemp[FieldNames[0]][1][-1], 1000)
 		# plt.plot(xdat, 1/self.ResTempFunc[FieldNames[0]](xdat))
-
-	def _recordCalData(self,datalines,start):
-		"""Used with the importCalibration function"""
-		count = int(datalines[start + 6].split('=')[1])
-		data = []
-		for i in range(start+7, start+7+count):
-			data.append([float(d) for d in datalines[i].strip('\n').strip(',').split(',')])
-		return data
 
 	def _movingaverage(self, datay, n):
 		"""Computes moving average of the y data set"""

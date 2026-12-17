@@ -7,6 +7,24 @@ You can now install the package locally using `pip`:
 uv pip install LongHCPulse
 ```
 
+## Reading data files directly
+
+The file readers can be used on their own. They return plain records and do no analysis:
+
+```python
+from LongHCPulse.io import read_ppms_raw, read_ppms_cal
+
+pulses = read_ppms_raw("Yb2Ti2O7_longpulse.raw")  # one Pulse per heat pulse
+pulse = pulses[0]
+heating = pulse.heater_on                          # True while the heater is on
+pulse.time[heating], pulse.thermometer_resistance[heating]
+pulse.bath_temperature, pulse.field, pulse.ppms_fit
+
+calibration = read_ppms_cal("DRPuck27.cal")        # wire conductance, heater and thermometer tables
+```
+
+`LongHCPulse.io.read_plain` reads the plain text format for data not taken on a PPMS, which is described in `data/NonPPMS/Non-PPMS_HeatCapacity.ipynb`.
+
 ## Running the tests
 
 ```bash
