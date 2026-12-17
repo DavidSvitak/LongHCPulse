@@ -7,6 +7,15 @@ You can now install the package locally using `pip`:
 uv pip install LongHCPulse
 ```
 
+## Running the tests
+
+```bash
+uv sync
+uv run pytest
+```
+
+The tests process the Yb2Ti2O7 example in `data/PPMS` and compare the results with reference values stored in `tests/golden`.
+
 ## V. 1.3.3
 
 Code for processing long pulse heat capacity data taken on a Quantum Design PPMS.
@@ -24,6 +33,10 @@ This is the file you should import into your python scripts.
 A runnable version of YbTiO_HeatCapacity.ipynb can be found at:
 [![Binder](http://mybinder.org/badge.svg)](http://mybinder.org:/repo/asche1/longhcpulse)
  [Note: MyBinder.org currently not working 6/30/17]
+
+### Updates in version 1.4.5 (December 17, 2026)
+- Fixed a crash on NumPy 1.24 and newer when the data file contains short pulses at more than one field, and a crash of the same kind in plotEntropy.
+- Added a test suite, which now runs in CI and before each release.
 
 ### Updates in version 1.3.3 (May 7, 2019)
 - Fixed bug in recordCalData function so that commas at the end of lines do not produce errors.

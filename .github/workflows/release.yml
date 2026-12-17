@@ -31,6 +31,9 @@ jobs:
           uv lock --upgrade
           uv sync --dev
 
+      - name: Test
+        run: uv run pytest
+
       - name: Publish to PyPI
         env:
           TWINE_USERNAME: __token__
