@@ -368,7 +368,9 @@ class LongHCPulse:
 		avgSpT[Bindex].append(np.mean(Tavg))
 		avgTCW.append([np.mean(Tavg), np.mean(KWavg), np.std(KWavg), len(Tavg)])
 
-		self.avgSpHc = np.array(avgSpHc)
+		# One list per field. Fields can hold different numbers of points, so this
+		# stays a list of lists (like avgSpT) instead of a rectangular array.
+		self.avgSpHc = avgSpHc
 		self.avgSpT = avgSpT
 		self.avgSpB = avgSpB
 		self.ScaledavgSpB = copy.deepcopy(self.avgSpB)
@@ -1153,7 +1155,8 @@ class LongHCPulse:
 			print(" combining traces...")
 			self._combineTraces(smooth)
 
-		self.Entropy = np.zeros_like(self.CombT)
+		# Combined traces differ in length from field to field, so keep one array per field.
+		self.Entropy = [np.zeros(len(T)) for T in self.CombT]
 		# loop through magnetic fields
 		for jj in range(len(Barray)):
 			B = Barray[jj]
