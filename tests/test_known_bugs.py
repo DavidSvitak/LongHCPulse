@@ -10,6 +10,7 @@ import pytest
 import reference
 from LongHCPulse import LongHCPulse, Thermometer
 from LongHCPulse.io import read_ppms_cal
+from test_legacy_import import write_raw
 
 
 @pytest.mark.xfail(strict=True, raises=TypeError,
@@ -85,3 +86,23 @@ def test_temperature_does_not_depend_on_the_sign_of_the_field(loaded):
     resistance = loaded.AvgThRes["f1"][1]
     np.testing.assert_array_equal(loaded._resisToTemp(resistance, -field),
                                   loaded._resisToTemp(resistance, field))
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="the uncertainty is divided by dT/dt instead of by its size, "
+                          "so it is negative on every cooling curve")
+def test_uncertainty_is_not_negative(computed):
+    uncertainty = computed.HC_uncertainty[np.isfinite(computed.HC_uncertainty)]
+    assert np.all(uncertainty >= 0)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="the moving average runs over the nan padding, which removes the "
+                          "last two temperatures of every curve shorter than the longest one")
+def test_shorter_curves_keep_all_their_temperatures(tmp_path):
+    path = tmp_path / "pulses.raw"
+    write_raw(path, [(8, 8), (6, 6)])
+    hc = LongHCPulse(datafile=str(path), calfile=str(reference.CAL_FILE), sampmass=1.0)
+    recorded = ~np.isnan(hc.rawdata[:, 1])
+    smoothed = ~np.isnan(hc.smoothedData[:, 1])
+    np.testing.assert_array_equal(smoothed, recorded)
