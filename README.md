@@ -50,7 +50,27 @@ sample.per_mole(1.8e-6)                              # J/K to J/(K mol)
 
 Their tables cannot be changed. To use other values, build a new object, for example `WireConductance(wire.temperature, 0.65 * wire.conductance)`.
 
-The `LongHCPulse` class converts resistance to temperature with a `Thermometer`. It does not use the other three objects yet and still works on its own `Kw`, `AddendaHC`, `sampmass` and `molarmass`.
+## Computing heat capacity
+
+`heat_capacity` turns pulses into heat capacity. It is the calculation behind `LongHCPulse.heatcapacity()` and can be used on its own:
+
+```python
+from LongHCPulse import HCOptions, heat_capacity
+
+results = heat_capacity(pulses, thermometer=thermometer, wire=wire, addenda=addenda, sample=sample)
+cooling = results[0].cooling                         # the first pulse; .heating is the other curve
+cooling.temperature, cooling.heat_capacity, cooling.uncertainty   # K, J/(K mol), J/(K mol)
+
+# Settings are given as HCOptions, for example no static offset and a wider cut near the bath:
+options = HCOptions(static_offset=0.0, min_rise=0.05)
+results = heat_capacity(pulses, thermometer=thermometer, wire=wire, addenda=addenda, options=options)
+```
+
+Each curve has one value per recorded point. Points that are discarded, at the ends of a curve and too close to the bath or to the maximum temperature, are NaN. Without `sample` the result is in J/K. With `addenda=None` nothing is subtracted.
+
+Pulses read with `read_plain` hold temperature instead of thermometer resistance and need no thermometer.
+
+The `LongHCPulse` class builds these objects from its own `Kw`, `AddendaHC`, `sampmass` and `molarmass` each time `heatcapacity()` is called, so changing those arrays in a notebook works as before.
 
 ## Running the tests
 
