@@ -8,7 +8,8 @@ import numpy as np
 import pytest
 
 import reference
-from LongHCPulse import LongHCPulse
+from LongHCPulse import LongHCPulse, Thermometer
+from LongHCPulse.io import read_ppms_cal
 
 
 @pytest.mark.xfail(strict=True, raises=TypeError,
@@ -66,3 +67,21 @@ def test_demag_keeps_long_pulse_fields(computed):
     computed.scaleDemagFactor(demagFac=reference.DEMAG_FACTOR,
                               magvsfield=reference.magnetization())
     assert computed.ScaledBfield[in_field_pulse] > 0
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="the loop that averaged repeated calibration points never stored "
+                          "its last group, and the class still leaves that group out")
+def test_highest_calibration_temperature_is_used(loaded):
+    thermometer = Thermometer.from_calibration(read_ppms_cal(reference.CAL_FILE))
+    for name, field in loaded.CalFields.items():
+        np.testing.assert_array_equal(loaded.AvgThRes[name], thermometer.tables[field])
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="a negative field is looked up as zero field")
+def test_temperature_does_not_depend_on_the_sign_of_the_field(loaded):
+    field = loaded.CalFields["f1"]
+    resistance = loaded.AvgThRes["f1"][1]
+    np.testing.assert_array_equal(loaded._resisToTemp(resistance, -field),
+                                  loaded._resisToTemp(resistance, field))

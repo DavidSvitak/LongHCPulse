@@ -10,7 +10,7 @@ readme = "README.md"
 authors = [{ name = "David Sviták", email = "svitakda@gmail.com" }, {name = "Allen Scheie", email = "scheie@jhu.edu"}]
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
-dependencies = ["numpy", "matplotlib", "scipy"]
+dependencies = ["numpy", "matplotlib", "scipy", "periodictable"]
 requires-python = ">=3.8"
 
 [dependency-groups]

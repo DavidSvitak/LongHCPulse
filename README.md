@@ -25,6 +25,33 @@ calibration = read_ppms_cal("DRPuck27.cal")        # wire conductance, heater an
 
 `LongHCPulse.io.read_plain` reads the plain text format for data not taken on a PPMS, which is described in `data/NonPPMS/Non-PPMS_HeatCapacity.ipynb`.
 
+## Calorimeter and sample
+
+The calibration of the calorimeter and the amount of sample are available as small objects:
+
+```python
+from LongHCPulse import Addenda, Sample, Thermometer, WireConductance
+
+thermometer = Thermometer.from_calibration(calibration)
+temperature = thermometer.temperature(pulse.thermometer_resistance, pulse.field)  # K
+
+wire = WireConductance.from_calibration(calibration)
+wire(0.2)                                            # W/K at 0.2 K
+wire.integral(pulse.bath_temperature, temperature)   # W flowing from the platform to the bath
+
+addenda = Addenda.from_pulses(pulses)                # the addenda values stored by the PPMS
+addenda(temperature)                                 # J/K
+
+sample = Sample(mass_mg=1.04, formula="Yb2Ti2O7")    # or molar_mass=553.82
+sample.per_mole(1.8e-6)                              # J/K to J/(K mol)
+```
+
+`Sample` computes the molar mass from the formula with the [periodictable](https://periodictable.readthedocs.io) package. If you give both a formula and a molar mass, they have to agree to within 0.1 %. Without either, `per_mole` raises an error and only `per_gram` is available.
+
+Their tables cannot be changed. To use other values, build a new object, for example `WireConductance(wire.temperature, 0.65 * wire.conductance)`.
+
+The `LongHCPulse` class converts resistance to temperature with a `Thermometer`. It does not use the other three objects yet and still works on its own `Kw`, `AddendaHC`, `sampmass` and `molarmass`.
+
 ## Running the tests
 
 ```bash

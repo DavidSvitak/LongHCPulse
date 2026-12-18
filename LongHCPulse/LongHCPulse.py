@@ -8,9 +8,10 @@ import matplotlib.pyplot as plt
 import matplotlib.lines as mlines
 import sys
 from scipy.interpolate import interp1d
-from scipy.interpolate import CubicSpline
 import copy
+import functools
 import pickle
+from .calorimeter import Thermometer, merge_close_points
 from .io import read_ppms_cal, read_ppms_raw
 cc = matplotlib.colors.ColorConverter()
 
@@ -104,8 +105,8 @@ class LongHCPulse:
 				self.rawdata[j,2,:n,kk] = pulse.heater_power[branch] #Heater Power (W)
 				# The temperature stored in the file is not used: for long pulses the
 				# PPMS calculates it incorrectly. Recompute it from thermometer resistance.
-				for i, resistance in enumerate(pulse.thermometer_resistance[branch]):
-					self.rawdata[j,1,i,kk] = self._resisToTemp(float(resistance), self.Bfield[j])
+				self.rawdata[j,1,:n,kk] = self._resisToTemp(
+					pulse.thermometer_resistance[branch], self.Bfield[j])
 
 		print("\r 100%")
 
@@ -338,71 +339,18 @@ class LongHCPulse:
 		# named f0 (zero field), f1, f2, ... in increasing calibration number.
 		FieldNames = ['f%d' % i for i in range(len(cal.thermometer_resistance))]
 		self.CalFields = dict(zip(FieldNames, cal.thermometer_resistance.keys()))
-		ThRes = dict(zip(FieldNames, cal.thermometer_resistance.values()))
-
-		for f in FieldNames:  # convert to sorted numpy array
-			ThRes[f] = ThRes[f].T
-			ThRes[f] = ThRes[f][ThRes[f][:,0].argsort()].T
 
 		# Combine close repeated values in thermometer resistance
-		self.AvgThRes = {fn: [[],[]] for fn in FieldNames}
-		AvgThTemp = {fn: [[],[]] for fn in FieldNames}
-		threshold = 0.005 #(K)
-		for f in FieldNames:
-			Tavg = []
-			Ravg = []
-			Tprev = ThRes[f][0,0]
-			for i, Tem in enumerate(ThRes[f][0]):
-				if (np.abs(Tem-Tprev) <= threshold) | (np.abs(Tem-Tprev)/Tem <= threshold):
-					Tavg.append(Tem)
-					Ravg.append(ThRes[f][1,i])
-				else:
-					self.AvgThRes[f][0].append(np.mean(Tavg))
-					self.AvgThRes[f][1].append(np.mean(Ravg))
-					Tavg = [Tem]
-					Ravg = [ThRes[f][1,i]]
-				Tprev = Tem
+		self.AvgThRes = {}   # Used for "_tempToResis"
+		for f, table in zip(FieldNames, cal.thermometer_resistance.values()):
+			# The group of points at the highest temperature is left out here.
+			self.AvgThRes[f] = merge_close_points(table[0], table[1])[:,:-1]
 
-			# Add a few extra points at the end so the cubic spline doesn't get messed up
-			# atr = self.AvgThRes[f]
-			# beginslope = (atr[1][0] - atr[1][1])/\
-			# 			(atr[0][0] - atr[0][1])
-			# xbeg1 = atr[0][0] - (atr[0][1] - atr[0][0])
-			# xbeg2 = (atr[0][0] + xbeg1)/2.
-			# xbeg3 = (xbeg1 + xbeg2)/2.
-			# xbeg4 = (xbeg1 + xbeg3)/2.
-			# for x in [xbeg2, xbeg3, xbeg4, xbeg1]:
-			# 	ynew = beginslope*(x-atr[0][0]) + atr[1][0]
-			# 	self.AvgThRes[f][0].insert(0,x)
-			# 	self.AvgThRes[f][1].insert(0,ynew)	
-
-			# endslope = (atr[1][-1] - atr[1][-2])/\
-			# 			(atr[0][-1] - atr[0][-2])
-			# xend1 = atr[0][-1] + (atr[0][-1] - atr[0][-2])
-			# xend2 = (atr[0][-1] + xend1)/2.
-			# xend3 = (xend2 + xend1)/2.
-			# xend4 = (xend2 + xend3)/2.
-			# for x in [xend4, xend2, xend3, xend1]:
-			# 	ynew = endslope*(x-atr[0][-1]) + atr[1][-1]
-			# 	self.AvgThRes[f][0].append(x)
-			# 	self.AvgThRes[f][1].append(ynew)
-
-		# Prepare functions for interpolation
-		self.ResTempFunc = {}
-		for f in FieldNames:
-			self.AvgThRes[f] = np.array(self.AvgThRes[f])   # Used for "_tempToResis"
-			# Smooth data (unhelpful)
-			#self.AvgThRes[f][0] = self._movingaverage( self.AvgThRes[f][0], 3)
-			AvgThTemp[f] = self.AvgThRes[f][:,self.AvgThRes[f][1].argsort()]  # Used for "_resisToTemp"
-			# self.ResTempFunc[f] = interp1d(AvgThTemp[f][1], AvgThTemp[f][0], kind='cubic',
-			# 	bounds_error = False)
-			self.ResTempFunc[f] = CubicSpline(AvgThTemp[f][1], AvgThTemp[f][0], 
-				bc_type = 'natural',extrapolate=True)
-
-		# plt.figure()
-		# plt.plot(AvgThTemp[FieldNames[0]][1], 1/AvgThTemp[FieldNames[0]][0], '.')
-		# xdat = np.linspace(AvgThTemp[FieldNames[0]][1][0],AvgThTemp[FieldNames[0]][1][-1], 1000)
-		# plt.plot(xdat, 1/self.ResTempFunc[FieldNames[0]](xdat))
+		self.thermometer = Thermometer(
+			{self.CalFields[f]: self.AvgThRes[f] for f in FieldNames})
+		# Temperature as a function of resistance at each calibration field
+		self.ResTempFunc = {f: functools.partial(self.thermometer.temperature, field=B)
+							for f, B in self.CalFields.items()}
 
 	def _movingaverage(self, datay, n):
 		"""Computes moving average of the y data set"""
@@ -511,13 +459,9 @@ class LongHCPulse:
 	def _resisToTemp(self, Resis, Field):
 		"""Used to compute temperature from thermometer resistance.
 		For long pulses, the PPMS calculates temperature incorrectly."""
-		## Interpolate temperatures
-		FieldArray = np.array(list(self.CalFields.values()))
-		IntrpTTemp = np.zeros(len(FieldArray))
-		for i,f in enumerate(FieldArray):
-			IntrpTTemp[i] = self.ResTempFunc['f'+str(i)](Resis)
-		## Interpolate resistance between two closest fields
-		return np.interp(Field, FieldArray, IntrpTTemp)
+		# A negative field is treated as zero field here, although the
+		# thermometer only responds to the size of the field.
+		return self.thermometer.temperature(Resis, max(Field, 0.0))
 
 	def _addenda(self,temp):
 		"""Returns the addenda Hc (in J/K) for a given temperature
