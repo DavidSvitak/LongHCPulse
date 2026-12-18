@@ -9,11 +9,25 @@ import matplotlib.lines as mlines
 import sys
 from scipy.interpolate import interp1d
 import copy
+import dataclasses
 import functools
 import pickle
-from .calorimeter import Thermometer, merge_close_points
+from .calorimeter import Addenda, Thermometer, WireConductance, merge_close_points
 from .io import read_ppms_cal, read_ppms_raw
+from .physics import HCOptions, heat_capacity
+from .pulse import Pulse
+from .sample import Sample
 cc = matplotlib.colors.ColorConverter()
+
+
+class _WireOneTrapezoidBelowBath(WireConductance):
+	"""Wire conductance as LongHCPulse has always integrated it.
+
+	When the sample is colder than the bath, the integral is taken as a single
+	trapezoid, even if calibration temperatures lie in between."""
+	def integral(self, lower, upper):
+		one_trapezoid = 0.5*(self(upper) + self(lower))*(upper - lower)
+		return np.where(upper < lower, one_trapezoid, super().integral(lower, upper))
 
 
 class LongHCPulse:
@@ -151,108 +165,70 @@ class LongHCPulse:
 		print(" - Computing Heat Capacity...")
 		# Initialize arrays
 		lenSD = len(self.smoothedData)
-		self.HC = np.zeros((lenSD, len(self.smoothedData[0,0]),2))
-		self.T = np.zeros((lenSD, len(self.smoothedData[0,0]),2))
-		self.HC_uncertainty = np.zeros((lenSD, len(self.smoothedData[0,0]),2))
+		numpts = len(self.smoothedData[0,0])
+		self.HC = np.full((lenSD, numpts, 2), np.nan)
+		self.T = np.full((lenSD, numpts, 2), np.nan)
+		self.HC_uncertainty = np.full((lenSD, numpts, 2), np.nan)
+		self.smoothedData[:,2] = np.nan
 
 		# Sort the addenda heat capacity curve (so it can be interpolated)
 		self.AddendaHC = self.AddendaHC[:,self.AddendaHC[0].argsort()]
 		self.ThermCondWire = self.ThermCondWire[:,self.ThermCondWire[0].argsort()]
 
-		SData = self.smoothedData #create convenient shorthand for smoothed data
+		# Kw and the other arrays may have been changed since the data was
+		# imported, so the calorimeter is described by what they hold now.
+		wire = _WireOneTrapezoidBelowBath(self.Kw[0], self.Kw[1])
+		addenda = Addenda(self.AddendaHC[0], self.AddendaHC[1])
+		sample = Sample(self.sampmass, self.molarmass)
+		# We approximate deltaKw from the spread of any short pulse data that exists.
+		try:
+			spread = self.avgThermCondWire
+			wire_error = lambda temp: np.interp(temp, spread[0], spread[2])
+		except AttributeError: wire_error = 4e-10   # <-- Dominant term
 
-		# Loop through all curves and compute heat capacity
+		#Eliminate values too close to max T or min T
+		if T_limit is not None and len(T_limit) == 2:
+			min_relative_rise, min_rise = T_limit
+		else:
+			min_relative_rise, min_rise = None, None
+		options = HCOptions(
+			smoothing_points=1,  # the temperatures in smoothedData are smoothed already
+			static_offset=StaticOffset,
+			min_relative_rise=min_relative_rise, min_rise=min_rise,
+			# T_lim_heating has always been applied to the cooling curve and
+			# T_lim_cooling to the heating curve.
+			top_cut_cooling=T_lim_heating, top_cut_heating=T_lim_cooling)
+
+		# One pulse per row of the arrays: the heating curve followed by the
+		# cooling curve, without the nan padding.
+		lengths = np.count_nonzero(~np.isnan(self.smoothedData[:,0]), axis=1)
+		pulses = []
 		for i in range(lenSD):
-			maxT = self.rawdata[i,1,-1,0]  #maximum temperature reached in heating pulse
-			for k in range(2):
-				for j in range(1,len(self.smoothedData[i,0,:,0])-2):
-					
-					Ts = self.smoothedData[i,1,j,k]
-					Ph = self.rawdata[i,2,j,k]
-					# Let thermal conductivity be the integral of conductivity w.r.t. temperature
-					# plus a static offset parameter (as defined by eq. 4.7b in the PPMS manual)
+			time, temperature, power = [
+				np.concatenate([data[i,:lengths[i,k],k] for k in range(2)])
+				for data in (self.smoothedData[:,0], self.smoothedData[:,1], self.rawdata[:,2])]
+			pulses.append(Pulse(time=time, recorded_temperature=temperature, heater_power=power,
+				bath_temperature=self.Tb[i], field=self.Bfield[i]))
 
-					KwIntegral = self._WireCondIntegral(self.Tb[i], Ts)
-					KwdT = KwIntegral  + self._WireCond(self.Tb[i])*(Ts- self.Tb[i])*StaticOffset
-					
-					# compute dT/dt using 2nd order central finite difference
-					dTdt = (8.*(SData[i,1,j+1,k]- SData[i,1,j-1,k]) - (SData[i,1,j+2,k]- SData[i,1,j-2,k]) )/\
-						(12.*(SData[i,0,j,k]-SData[i,0,j-1,k]))
-					# compute dT/dt using 1st order central finite difference
-					#dTdt = (SData[i,1,j+1,k]- SData[i,1,j-1,k])/\
-					#	(2*(SData[i,0,j,k]-SData[i,0,j-1,k]))
+		# The maximum temperature of a pulse has always been read from the end of the
+		# padded heating curve. For a heating curve shorter than the longest one in
+		# the file that is nan, and the cuts near the maximum are not applied.
+		no_top_cut = dataclasses.replace(options, top_cut_heating=None, top_cut_cooling=None)
 
-					# compute heat capacity
-					#################################################
-					SData[i,2,j,k] = (-KwdT + Ph)/dTdt
-					#################################################
-
-					# subtract addenda
-					SData[i,2,j,k] -= self._addenda(Ts)
-
-					###############################
-					# Compute uncertainty
-					###############################
-					deltaTb = 0.0001		
-					deltaTs = 0.00003
-					if k == 0 : deltaP = 0.1e-12	# typically negligible
-					else: deltaP = 0
-					# We approximate deltaKw from the spread of any short pulse data that exists.
-					try: deltaKw = np.interp(Ts, self.avgThermCondWire[0], self.avgThermCondWire[2])
-					except AttributeError: deltaKw = 4e-10   # <-- Dominant term
-					deltaS = StaticOffset*0.1
-					#######################################
-					self.HC_uncertainty[i,j,k] = 1/dTdt * np.sqrt(
-							((1-StaticOffset)*self._WireCond(self.Tb[i])*  deltaTb)**2  +\
-							((1+StaticOffset)*(Ts - self.Tb[i])*  deltaKw)**2  +\
-							deltaP**2  +\
-							(self._WireCond(self.Tb[i])*(Ts - self.Tb[i])*deltaS)**2 +\
-							((self._WireCond(Ts)+StaticOffset*self._WireCond(self.Tb[i]))**2 +\
-									(65*SData[i,2,j,k]**2)/
-									(72*(SData[i,0,j,k]-SData[i,0,j-1,k])**2)) * deltaTs**2
-						)
-					####################################################
-
-					#Eliminate values too close to max T or min T
-					if T_limit is not None and len(T_limit) == 2:
-						if (((Ts - self.Tb[i])/self.Tb[i] < T_limit[0]) or ((Ts - self.Tb[i]) < T_limit[1])):  
-							SData[i,2,j,k] = np.nan
-							
-					if k == 1: #Eliminate values too close to max T on heating
-						if T_lim_heating is not None:
-							if (maxT  - Ts)/(maxT-self.Tb[i]) < T_lim_heating:  
-								SData[i,2,j,k] = np.nan
-								
-					elif k == 0:  #Eliminate values to close to min T on cooling
-						if T_lim_cooling is not None:
-							if (maxT  - Ts)/(maxT-self.Tb[i]) < T_lim_cooling:  
-								SData[i,2,j,k] = np.nan
-
-				# first two and last two data points can't have value: no n-1 term
-				SData[i,2,0,k] = np.nan  
-				SData[i,2,1,k] = np.nan  
-				SData[i,2,-1,k] = np.nan  
-				SData[i,2,-2,k] = np.nan
-				SData[i,2,-3,k] = np.nan
-				# eliminate the first few points from a heating pulse (never reliable)
-				if k ==0: SData[i,2,2:5,k] *= np.nan 
-
-				# Apply this same elimination to uncertainty
-				self.HC_uncertainty[i,np.argwhere(np.isnan(SData[i,2,:,k])),k] *= np.nan
-
-				# Take moving average of data
-				self.T[i,:,k] = SData[i,1,:,k]
-				self.HC[i,:,k] =SData[i,2,:,k]
-				#self.HC[i,:,k] = self._movingaverage( SData[i,2,:,k], smoothlevel)
-			#Print progress
-			sys.stdout.write('\r %d%% ' % (100*i/lenSD))
-			sys.stdout.flush() # important
+		for i, pulse in enumerate(pulses):
+			result = heat_capacity([pulse], wire=wire, addenda=addenda, wire_error=wire_error,
+				options=options if lengths[i,0] == numpts else no_top_cut)[0]
+			for k, curve in enumerate([result.heating, result.cooling]):  # 0 = heating, 1 = cooling
+				n = lengths[i,k]
+				self.T[i,:n,k] = curve.temperature
+				self.HC[i,:n,k] = curve.heat_capacity
+				# The uncertainty has always had the sign of dT/dt.
+				self.HC_uncertainty[i,:n,k] = np.copysign(curve.uncertainty, curve.rate)
+				self.smoothedData[i,2,:n,k] = curve.heat_capacity
 
 		# Convert to J/K/mol from J/K
-		self.HC *= self.molarmass/(self.sampmass*1e-3)
-		self.HC_uncertainty *= self.molarmass/(self.sampmass*1e-3) 
-
-		print("\r 100%")
+		self.HC = sample.per_mole(self.HC)
+		self.HC_uncertainty = sample.per_mole(self.HC_uncertainty)
 
 	def shortPulseAverage(self):
 		"""Combine short pulse data points taken at the same temperatures. Threshold
@@ -399,48 +375,6 @@ class LongHCPulse:
 
 
 
-	def _WireCond(self,temp):
-		"""Returns the wire conductivity for a given temperature
-		(must run 'importCalibration' first)"""
-		tcw= self.Kw
-		return np.interp(temp, tcw[0], tcw[1])
-
-		# #atcw = self.avgThermCondWire	
-		# if np.logical_and(temp < tcw[0,-1], temp>tcw[0,0]):
-		# 	return np.interp(temp, tcw[0], tcw[1])
-		# #If temp is not in range of avgThermCondWire, extrapolate last two points.
-		# elif temp < atcw[0,0]:
-		# 	x1, y1, x2, y2 = tcw[0,0], tcw[1,0], tcw[0,1], tcw[1,1]
-		# 	AA = (y2-y1)/(x2-x1)
-		# 	BB = y1-AA*x1
-		# 	return AA*temp + BB
-		# elif temp > atcw[0,-1]:
-		# 	x1, y1, x2, y2 = tcw[0,-2], tcw[1,-2], tcw[0,-1], tcw[1,-1]
-		# 	AA = (y2-y1)/(x2-x1)
-		# 	BB = y1-AA*x1
-		# 	return AA*temp + BB
-		# #return np.interp(temp, self.ThermCondWire[0], self.ThermCondWire[1])
-
-	def _WireCondIntegral(self, temp1, temp2):
-		"""Used for computing heat capacity"""
-		tcw = self.Kw
-
-		startK = self._WireCond(temp1)
-		endK = self._WireCond(temp2)
-		intermediate = np.where(np.logical_and(tcw[0]>temp1, tcw[0]<temp2))[0]
-		if len(intermediate) == 0:
-			Kint = 0.5*(endK + startK)*(temp2-temp1)
-		else:
-			interT = tcw[0][intermediate]
-			interK = tcw[1][intermediate]
-			# Integrate with the trapezoid rule
-			Kint = 0.5*(startK + interK[0])*(interT[0]-temp1)
-			for i in range(len(intermediate)-1):
-				Kint += 0.5*(interK[i] + interK[i+1])*(interT[i+1]-interT[i])
-			Kint += 0.5*(endK + interK[-1])*(temp2-interT[-1])
-		return Kint
-
-
 	def _HeaterRes(self,temp):
 		"""Returns the heater resistance for a given temperature
 		(must run 'importCalibration' first)"""
@@ -462,12 +396,6 @@ class LongHCPulse:
 		# A negative field is treated as zero field here, although the
 		# thermometer only responds to the size of the field.
 		return self.thermometer.temperature(Resis, max(Field, 0.0))
-
-	def _addenda(self,temp):
-		"""Returns the addenda Hc (in J/K) for a given temperature
-		(also works for an array of temperatures)"""
-		return np.interp(temp, self.AddendaHC[0], self.AddendaHC[1])
-
 
 	def _combineTraces(self,smooth, FieldBinSize=10, useHeatPulses=False, onlyHeatPulses=False):
 		"""Combines all heat capacity traces into a single line.

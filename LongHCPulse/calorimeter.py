@@ -157,9 +157,9 @@ class WireConductance:
             self.temperature, self.conductance, "temperature", "conductance")
         object.__setattr__(self, "temperature", temperature)
         object.__setattr__(self, "conductance", conductance)
-        # Integral of the conductance from the first table temperature up to each one.
-        segments = 0.5 * (conductance[1:] + conductance[:-1]) * np.diff(temperature)
-        object.__setattr__(self, "_cumulative", np.concatenate(([0.0], np.cumsum(segments))))
+        # Area under the curve in each table interval.
+        intervals = 0.5 * (conductance[:-1] + conductance[1:]) * np.diff(temperature)
+        object.__setattr__(self, "_intervals", intervals)
 
     @classmethod
     def from_calibration(cls, calibration) -> "WireConductance":
@@ -179,21 +179,38 @@ class WireConductance:
         bath is at ``lower`` and the platform at ``upper``. It is negative if
         ``upper`` is the smaller of the two. Numbers and arrays are accepted.
         """
-        return self._antiderivative(upper) - self._antiderivative(lower)
+        lower = np.asarray(lower, dtype=float)
+        upper = np.asarray(upper, dtype=float)
+        area = self._area(np.minimum(lower, upper), np.maximum(lower, upper))
+        return np.where(upper < lower, -area, area)[()]
 
-    def _antiderivative(self, temperature):
-        """Integral of the conductance from the first table temperature to ``temperature``."""
+    def _area(self, start, stop):
+        """Area under the interpolated conductance from ``start`` up to ``stop``.
+
+        The pieces are added one after the other, going up in temperature.
+        They all have the same sign, so the result stays accurate when
+        ``start`` and ``stop`` are close together.
+        """
         table_t, table_k = self.temperature, self.conductance
-        temperature = np.asarray(temperature, dtype=float)
-        inside = np.clip(temperature, table_t[0], table_t[-1])
-        # The table interval that holds each temperature, and the area under
-        # the part of that interval which lies below the temperature.
-        index = np.clip(np.searchsorted(table_t, inside, side="right") - 1, 0, len(table_t) - 1)
-        partial = 0.5 * (table_k[index] + self(inside)) * (inside - table_t[index])
-        # Beyond the ends of the table the conductance is constant.
-        beyond = (table_k[0] * np.minimum(temperature - table_t[0], 0.0)
-                  + table_k[-1] * np.maximum(temperature - table_t[-1], 0.0))
-        return self._cumulative[index] + partial + beyond
+        # With no table temperature in between, the curve is one straight piece.
+        one_piece = 0.5 * (self(start) + self(stop)) * (stop - start)
+        if one_piece.size == 0:
+            return one_piece
+        # Otherwise the table temperatures first .. last lie in between.
+        first = np.searchsorted(table_t, start, side="right")
+        last = np.searchsorted(table_t, stop, side="left") - 1
+        in_between = last >= first
+        low = np.minimum(first, len(table_t) - 1)  # valid indices also where
+        high = np.maximum(last, 0)                 # nothing lies in between
+        # From start to the first table temperature,
+        pieces = 0.5 * (self(start) + table_k[low]) * (table_t[low] - start)
+        # then the whole table intervals up to the last one,
+        for interval in range(int(np.min(first)), int(np.max(last))):
+            covered = (first <= interval) & (interval < last)
+            pieces = pieces + np.where(covered, self._intervals[interval], 0.0)
+        # then from the last table temperature to stop.
+        pieces = pieces + 0.5 * (table_k[high] + self(stop)) * (stop - table_t[high])
+        return np.where(in_between, pieces, one_piece)
 
 
 @dataclass(frozen=True, eq=False)
